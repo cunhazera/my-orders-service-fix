@@ -1,5 +1,7 @@
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,7 +34,15 @@ public class OrderHistoryService {
     public static final int CACHE_MAX = 1000;
 
     private final Db db;
-    private final Map<Long, Customer> customerCache = new HashMap<>();
+
+    /** Access order (true): each read moves a customer to the end, so the eldest is the least recently used. */
+    private final Map<Long, Customer> customerCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Customer> eldest) {
+                    return size() > CACHE_MAX;
+                }
+            });
 
     public OrderHistoryService(Db db) {
         this.db = db;
@@ -40,7 +50,14 @@ public class OrderHistoryService {
 
     /** The customer shown at the top of the page. Cached, so the database is not asked every time. */
     public Customer customer(long customerId) {
-        return customerCache.computeIfAbsent(customerId, db::findCustomer);
+        Customer customer = customerCache.get(customerId);
+        if (customer == null) {
+            customer = db.findCustomer(customerId); // outside the cache lock, so a slow query blocks nobody else
+            if (customer != null) {
+                customerCache.put(customerId, customer);
+            }
+        }
+        return customer;
     }
 
     public int cachedCustomers() {
@@ -54,10 +71,12 @@ public class OrderHistoryService {
         if (from >= all.size()) {
             return List.of();
         }
-        int to = Math.min(from + size + 1, all.size());
+        int to = Math.min(from + size, all.size());
+        List<Order> orders = all.subList(from, to);
+        Map<Long, List<Item>> items = db.itemsOfOrders(orders.stream().map(Order::id).toList());
         List<OrderView> views = new ArrayList<>();
-        for (Order order : all.subList(from, to)) {
-            views.add(new OrderView(order.id(), order.date(), db.itemsOf(order.id())));
+        for (Order order : orders) {
+            views.add(new OrderView(order.id(), order.date(), items.getOrDefault(order.id(), List.of())));
         }
         return views;
     }
